@@ -1,0 +1,23 @@
+{
+  "name": "e3dai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AVEVA E3D MCP server, Skill, and Windows client installer backed by a local corpus",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning src/server.mjs",
+    "index:build": "node --no-warnings=ExperimentalWarning src/cli.mjs build-index",
+    "token": "node --no-warnings=ExperimentalWarning src/cli.mjs token",
+    "stats": "node --no-warnings=ExperimentalWarning src/cli.mjs stats",
+    "backup": "node --no-warnings=ExperimentalWarning src/cli.mjs backup",
+    "restore": "node --no-warnings=ExperimentalWarning src/cli.mjs restore",
+    "test": "node --no-warnings=ExperimentalWarning tests/verify-all.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  }
+}

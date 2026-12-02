@@ -1,0 +1,9 @@
+# For local testing, use http://127.0.0.1:8765/mcp.
+# Set the device token in the E3DAI_MCP_TOKEN user environment variable.
+
+[mcp_servers.e3dai]
+url = "https://e3dai.bittokki.com/mcp"
+bearer_token_env_var = "E3DAI_MCP_TOKEN"
+enabled_tools = ["get_e3d_context"]
+startup_timeout_sec = 15
+tool_timeout_sec = 45

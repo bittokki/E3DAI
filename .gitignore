@@ -1,0 +1,29 @@
+# Local environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+
+# Runtime databases, indexes, backups, PID & logs (NEVER commit)
+data/
+local/
+backups/
+logs/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.pid
+*.log
+*.bak
+
+# Dependencies & OS artifacts
+node_modules/
+Thumbs.db
+.DS_Store
+
+# Private local guides
+/사용방법.MD
+/설치방법.MD
+/docs/migration.md
+/docs/security.md
+/docs/server.md
+/docs/tunnel.md
