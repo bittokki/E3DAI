@@ -5,12 +5,17 @@ param(
   [string]$Action,
 
   [string]$Device = "",
-  [string]$Label = ""
+  [string]$Label = "",
+  [switch]$Unlimited
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
+
+if ($Unlimited -and $Action -ne "issue") {
+  throw "-Unlimited can only be used with -Action issue."
+}
 
 if ($Action -eq "list") {
   node --no-warnings=ExperimentalWarning src/cli.mjs token list
@@ -22,11 +27,12 @@ if ([string]::IsNullOrWhiteSpace($Device)) {
 }
 
 if ($Action -eq "issue") {
-  if ([string]::IsNullOrWhiteSpace($Label)) {
-    node --no-warnings=ExperimentalWarning src/cli.mjs token issue --device $Device
-  } else {
-    node --no-warnings=ExperimentalWarning src/cli.mjs token issue --device $Device --label $Label
+  $tokenArgs = @("token", "issue", "--device", $Device)
+  if (-not [string]::IsNullOrWhiteSpace($Label)) {
+    $tokenArgs += @("--label", $Label)
   }
+  if ($Unlimited) { $tokenArgs += "--unlimited" }
+  node --no-warnings=ExperimentalWarning src/cli.mjs @tokenArgs
   exit $LASTEXITCODE
 }
 

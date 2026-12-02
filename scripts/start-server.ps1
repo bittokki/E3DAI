@@ -112,18 +112,13 @@ try {
     }
   }
 
-  $credential = $null
-  if (Test-Path -LiteralPath $tokenFile -PathType Leaf) {
-    try { $credential = ConvertTo-SecureString ([IO.File]::ReadAllText($tokenFile)) } catch {
-      Write-Host '[INFO] The saved Tunnel token could not be read under this Windows account.'
-    }
+  if (-not (Test-Path -LiteralPath $tokenFile -PathType Leaf)) {
+    throw 'The Cloudflare Tunnel token has not been saved. Run start-server.bat -SaveTunnelToken once in this Windows account, then run start-server.bat again.'
   }
-  if (-not $credential) {
-    $credential = Read-TunnelToken
-    try { Save-TunnelToken $credential } catch {
-      $credential.Dispose()
-      throw
-    }
+  try {
+    $credential = ConvertTo-SecureString ([IO.File]::ReadAllText($tokenFile))
+  } catch {
+    throw 'This Windows account could not read the saved Cloudflare Tunnel token. Run start-server.bat -SaveTunnelToken in this account, then run start-server.bat again.'
   }
 
   $previousToken = [Environment]::GetEnvironmentVariable('TUNNEL_TOKEN', 'Process')

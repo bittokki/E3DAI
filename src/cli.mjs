@@ -71,9 +71,14 @@ async function main() {
       if (sub === 'issue') {
         const deviceId = flags.device || positional[1];
         if (!deviceId || typeof deviceId !== 'string') {
-          throw new Error('Usage: token issue --device <device-id> [--label <description>] [--raw]');
+          throw new Error('Usage: token issue --device <device-id> [--label <description>] [--unlimited] [--raw]');
         }
-        const issued = store.issueToken(deviceId, typeof flags.label === 'string' ? flags.label : '');
+        if (flags.unlimited !== undefined && flags.unlimited !== true) {
+          throw new Error('--unlimited does not take a value. Omit it to apply the standard query limits.');
+        }
+        const issued = store.issueToken(deviceId, typeof flags.label === 'string' ? flags.label : '', {
+          unlimited: flags.unlimited === true,
+        });
         if (flags.raw) {
           process.stdout.write(issued.token);
         } else {
@@ -84,6 +89,7 @@ async function main() {
                 device_id: issued.deviceId,
                 label: issued.label,
                 created_at: issued.createdAt,
+                unlimited: issued.unlimited,
                 bearer_token: issued.token,
                 notice:
                   'Store this token securely in the client device environment variable E3DAI_MCP_TOKEN. Only its SHA-256 hash is stored on the server.',
@@ -239,7 +245,7 @@ async function main() {
     [
       'E3DAI Server CLI:',
       '  node src/cli.mjs build-index',
-      '  node src/cli.mjs token issue --device <id> [--label <text>] [--raw]',
+      '  node src/cli.mjs token issue --device <id> [--label <text>] [--unlimited] [--raw]',
       '  node src/cli.mjs token list',
       '  node src/cli.mjs token revoke --device <id>',
       '  node src/cli.mjs stats',

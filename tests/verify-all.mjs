@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { getConfig, REPO_ROOT } from '../src/config.mjs';
 import { buildCorpusIndex } from '../src/indexer.mjs';
 import { startE3dAiServer } from '../src/server.mjs';
+import { verifyCorpusSyntax, verifySyntaxFixtures } from './verify-syntax.mjs';
 
 const results = [];
 
@@ -68,6 +69,23 @@ const REPRESENTATIVE_30_QUERIES = [
   { q: '배관 맞대기 용접 개선(Bevel) 형상 및 벽두께별 용접 끝단 기준', mod: 'ENGINEERING', sym: ['BEVEL', 'ASME B16.25'] },
 ];
 
+const EXPECTED_BENCHMARK_DOMAINS = {
+  PML: 'pml',
+  PMLNET: 'pmlnet',
+  ADMIN: 'platform-db-admin',
+  LEXICON: 'platform-db-admin',
+  PARAGON: 'catalogue-spec',
+  SPECON: 'catalogue-spec',
+  PIPE: 'modelling',
+  EQUI: 'modelling',
+  MODEL: 'modelling',
+  STRU: 'modelling',
+  DRAW: 'drawing-isodraft',
+  ISODRAFT: 'drawing-isodraft',
+  INTEGRATION: 'integration',
+  ENGINEERING: 'engineering-reference',
+};
+
 async function main() {
   const localDir = path.join(REPO_ROOT, 'local');
   const corpusDir = path.join(localDir, 'corpus');
@@ -83,6 +101,9 @@ async function main() {
   try {
     const indexDbPath = path.join(dataDir, 'index.sqlite');
     const original = buildCorpusIndex({ corpusDir, indexDbPath });
+
+    await runCheck('Syntax Evidence Fixtures', () => verifySyntaxFixtures(tmpRoot));
+    await runCheck('E3D Syntax Evidence Regression', () => verifyCorpusSyntax(indexDbPath));
 
     await runCheck('Corpus Configuration & Loopback Binding', () => {
       assert.throws(() => getConfig({ host: '0.0.0.0' }), /loopback only/i);
@@ -226,6 +247,8 @@ async function main() {
 
       const instructions = client.getInstructions() || '';
       assert.match(instructions, /get_e3d_context/);
+      assert.match(instructions, /symbol_matches/);
+      assert.match(instructions, /version_match/);
       assert.match(instructions, /evidence_id, release 또는 조회 내역을 기재하지 않는다/);
       assert.match(instructions, /출처나 참고 링크는 사용자가 요청했을 때만/);
 
@@ -266,6 +289,9 @@ async function main() {
       assert.ok(validRes.evidence.length >= 1 && validRes.evidence.length <= 5);
       assert.ok(validRes.release);
       assert.ok(validRes.evidence.every(item => item.evidence_id && item.title));
+      assert.deepEqual(validRes.symbol_matches, [{ symbol: 'OBST', match: 'exact' }]);
+      assert.ok(validRes.evidence.some(item => item.exact_symbols.includes('OBST')));
+      assert.ok(validRes.evidence.every(item => ['match', 'older', 'other', 'unknown'].includes(item.version_match)));
       assert.doesNotMatch(validRes.limitations.join('\n'), /런타임 실행 검증은 수행하지 않았습니다/);
 
       await client.close();
@@ -489,40 +515,43 @@ async function main() {
       const client = new Client({ name: 'e3dai-bench', version: '1.0.0' });
       await client.connect(transport);
 
-      let foundCount = 0;
       let totalMs = 0;
       let maxCharsObserved = 0;
       const hitDomains = new Set();
 
-      for (const item of REPRESENTATIVE_30_QUERIES) {
-        const qStart = performance.now();
-        const res = await client.callTool({
-          name: 'get_e3d_context',
-          arguments: {
-            question_summary: item.q,
-            e3d_version: '3.1',
-            module: item.mod,
-            symbols: item.sym,
-          },
-        });
-        const elapsed = performance.now() - qStart;
-        totalMs += elapsed;
-        const txt = res.content[0].text;
-        maxCharsObserved = Math.max(maxCharsObserved, txt.length);
-        assert.ok(txt.length <= 12000, `Query exceeded 12000 chars: ${item.q}`);
-        const parsed = JSON.parse(txt);
-        if (parsed.status === 'found' && parsed.evidence.length > 0) {
-          foundCount += 1;
-          for (const ev of parsed.evidence) hitDomains.add(ev.domain);
+      try {
+        for (const item of REPRESENTATIVE_30_QUERIES) {
+          const qStart = performance.now();
+          const res = await client.callTool({
+            name: 'get_e3d_context',
+            arguments: {
+              question_summary: item.q,
+              e3d_version: '3.1',
+              module: item.mod,
+              symbols: item.sym,
+            },
+          });
+          totalMs += performance.now() - qStart;
+          const txt = res.content[0].text;
+          maxCharsObserved = Math.max(maxCharsObserved, txt.length);
+          assert.ok(txt.length <= 12000, `Query exceeded 12000 chars: ${item.q}`);
+          const parsed = JSON.parse(txt);
+          const expectedDomain = EXPECTED_BENCHMARK_DOMAINS[item.mod];
+          assert.ok(expectedDomain, `Missing expected domain for ${item.mod}`);
+          assert.equal(parsed.status, 'found', item.q);
+          const topDomain = parsed.evidence[0]?.domain;
+          assert.equal(topDomain, expectedDomain, item.q);
+          hitDomains.add(topDomain);
         }
+      } finally {
+        await client.close();
       }
 
-      await client.close();
       const avgMs = (totalMs / REPRESENTATIVE_30_QUERIES.length).toFixed(1);
-      assert.equal(foundCount, 30, `Expected 30/30 found, got ${foundCount}/30`);
+      assert.equal(REPRESENTATIVE_30_QUERIES.length, 30);
       assert.equal(hitDomains.size, 8, `Expected coverage across all 8 domains, got ${hitDomains.size}`);
 
-      return `30/30 queries matched (100%), all 8 domains covered, avg latency ${avgMs}ms, max response ${maxCharsObserved} chars (<=12,000)`;
+      return `30/30 top results in the expected domain, all 8 domains covered, avg latency ${avgMs}ms, max response ${maxCharsObserved} chars (<=12,000)`;
     });
 
     await runCheck('Atomic Index Replacement During Live Server', async () => {

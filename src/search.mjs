@@ -66,6 +66,105 @@ function escapeFtsToken(tok) {
   return `"${String(tok).replace(/"/g, '""')}"`;
 }
 
+function symbolPattern(key) {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9_!$:])${escaped}(?![a-z0-9_!$])`, 'i');
+}
+
+function getVersionParts(value) {
+  return /\b\d+(?:\.\d+)+\b/.exec(value)?.[0].split('.').map(Number);
+}
+
+function classifyVersion(appliesTo, requested) {
+  if (!requested) return 'unknown';
+  let older = false;
+  let other = false;
+
+  for (const { product, releases } of appliesTo) {
+    if (/\bPDMS\b/i.test(product) && !/\b(?:E3D|Everything3D)\b/i.test(product)) {
+      older = true;
+      continue;
+    }
+    if (!/\b(?:E3D|Everything3D)\b/i.test(product) && !/^\d+(?:\.\d+)+$/.test(product.trim())) continue;
+
+    for (const value of [product, ...releases]) {
+      const version = getVersionParts(value);
+      if (!version) continue;
+      // A major/minor release covers its patches. Keep two explicitly different patches distinct.
+      const firstDifference = version.slice(0, requested.length).findIndex((n, i) => n !== requested[i]);
+      if (firstDifference === -1) return 'match';
+      if (version[firstDifference] < requested[firstDifference]) older = true;
+      else other = true;
+    }
+  }
+
+  if (older) return 'older';
+  return other ? 'other' : 'unknown';
+}
+
+const VERSION_RANK = { match: 3, older: 2, unknown: 1, other: 0 };
+
+function parseMarkdown(body) {
+  const blocks = [];
+  let heading = '';
+  let lines = [];
+  let fence;
+
+  const flush = (code = false) => {
+    if (!lines.length) return;
+    blocks.push({ heading, text: lines.join('\n'), code });
+    lines = [];
+  };
+
+  for (const line of body.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      lines.push(line);
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+        flush(true);
+        fence = undefined;
+      }
+    } else if (marker) {
+      flush();
+      fence = marker[1];
+      lines.push(line);
+    } else if (/^#{1,6}\s/.test(line)) {
+      flush();
+      heading = line.trim();
+    } else if (!line.trim()) {
+      flush();
+    } else {
+      lines.push(line);
+    }
+  }
+  if (!fence) flush();
+  return { blocks, complete: !fence };
+}
+
+function renderBlocks(blocks) {
+  let lastHeading;
+  const parts = [];
+  for (const { heading, text } of blocks) {
+    if (heading && heading !== lastHeading) parts.push(heading);
+    parts.push(text);
+    lastHeading = heading;
+  }
+  return parts.join('\n\n');
+}
+
+function excerptBlocks(blocks, matchers) {
+  return blocks.map((block, index) => {
+    const text = normalizeSymbolKey(block.text);
+    const matches = matchers.filter(({ pattern }) => pattern.test(text)).length;
+    const condition = /적용|전제|조건|주의|예외|계약|conditions?|prerequisites?|returns?/i.test(block.heading);
+    const example = /구문|예제|syntax|example/i.test(block.heading);
+    const priority = block.code
+      ? (matches ? 90 : 40) + (example ? 10 : 0)
+      : (condition ? 50 : 10) + (matches ? 18 : 0);
+    return { index, priority: priority + matches };
+  }).sort((a, b) => b.priority - a.priority || a.index - b.index);
+}
+
 export class SearchEngine {
   constructor({ indexDbPath, maxEvidenceCount = 5, maxResponseChars = 12000 }) {
     this.indexDbPath = indexDbPath;
@@ -157,44 +256,44 @@ export class SearchEngine {
       };
     }
 
-    const scoreByDoc = new Map();
-    const matchedReasons = new Map();
-
-    const addScore = (docId, delta, reason) => {
-      scoreByDoc.set(docId, (scoreByDoc.get(docId) || 0) + delta);
-      if (reason) {
-        if (!matchedReasons.has(docId)) matchedReasons.set(docId, new Set());
-        matchedReasons.get(docId).add(reason);
-      }
+    const requestedVersion = getVersionParts(e3dVersion);
+    const matchers = [...new Map(symbols.map(symbol => {
+      const key = normalizeSymbolKey(symbol);
+      return [key, { symbol, key, pattern: symbolPattern(key) }];
+    })).values()];
+    const explicitKeys = new Set(matchers.map(({ key }) => key));
+    const scores = new Map();
+    const scoreFor = id => {
+      if (!scores.has(id)) scores.set(id, { score: 0, reasons: new Set(), matches: new Map() });
+      return scores.get(id);
     };
 
-    // 1. Exact and bare symbol / alias lookup
-    const exactLookupStmt = db.prepare(
-      'SELECT doc_id, raw_value, kind FROM symbol_lookup WHERE norm_key = ? OR bare_key = ?'
+    const exactLookup = db.prepare(
+      'SELECT doc_id, raw_value, kind, norm_key FROM symbol_lookup WHERE norm_key = ? OR bare_key = ?'
     );
-    const partialLookupStmt = db.prepare(
-      'SELECT doc_id, raw_value, kind FROM symbol_lookup WHERE norm_key LIKE ? LIMIT 40'
+    const partialLookup = db.prepare(
+      "SELECT doc_id, raw_value, kind, norm_key FROM symbol_lookup WHERE norm_key LIKE ? ESCAPE '\\' ORDER BY doc_id, norm_key LIMIT 40"
     );
+    const keys = new Set([...symbols, ...keywords, ...extractedFromSummary.slice(0, 12)].map(normalizeSymbolKey));
+    for (const key of keys) {
+      const explicit = explicitKeys.has(key);
+      const rows = exactLookup.all(key, stripLeadingPmlSigils(key) || key);
+      if (key.length >= 3) rows.push(...partialLookup.all('%' + key.replace(/[\\%_]/g, '\\$&') + '%'));
 
-    const candidateSymbolTerms = [...new Set([...symbols, ...keywords, ...extractedFromSummary.slice(0, 12)])];
-    for (const term of candidateSymbolTerms) {
-      const nk = normalizeSymbolKey(term);
-      const bk = stripLeadingPmlSigils(term);
-      if (!nk) continue;
-      const isExplicitSymbol = symbols.some(s => normalizeSymbolKey(s) === nk);
-
-      const exactRows = exactLookupStmt.all(nk, bk || nk);
-      for (const r of exactRows) {
-        const weight = r.kind === 'symbol' ? (isExplicitSymbol ? 70 : 50) : 35;
-        addScore(r.doc_id, weight, r.raw_value);
-      }
-
-      if (nk.length >= 3) {
-        const likePattern = `%${nk.replace(/[%_]/g, '')}%`;
-        const partialRows = partialLookupStmt.all(likePattern);
-        for (const r of partialRows) {
-          addScore(r.doc_id, r.kind === 'symbol' ? 18 : 10, r.raw_value);
+      // Repeated aliases and substring hits contribute only once per document and query term.
+      const strongest = new Map();
+      for (const row of rows) {
+        const exact = row.norm_key === key;
+        const weight = exact ? (row.kind === 'symbol' ? 42 : 34) : 8;
+        if (weight > (strongest.get(row.doc_id)?.weight ?? 0)) {
+          strongest.set(row.doc_id, { exact, weight, value: row.raw_value });
         }
+      }
+      for (const [id, { exact, weight, value }] of strongest) {
+        const stat = scoreFor(id);
+        stat.score += explicit ? weight : Math.round(weight / 3);
+        stat.reasons.add(value);
+        if (explicit) stat.matches.set(key, exact ? 'exact' : 'partial');
       }
     }
 
@@ -223,180 +322,163 @@ export class SearchEngine {
         for (let idx = 0; idx < ftsRows.length; idx++) {
           const row = ftsRows[idx];
           const bm25Boost = Math.max(4, 36 - idx * 1.1) + Math.min(25, Math.abs(Number(row.rank || 0)) * 1.5);
-          addScore(row.id, bm25Boost, null);
+          scoreFor(row.id).score += bm25Boost;
         }
       } catch {
         // Fallback if a rare FTS syntax token occurs: symbol lookup still holds results
       }
     }
 
-    if (scoreByDoc.size === 0) {
-      return {
-        status: 'no_evidence',
-        release: statusInfo.release,
-        evidence: [],
-        limitations: [
-          '요청한 심볼과 키워드에 일치하는 근거를 현재 색인에서 찾지 못했습니다.',
-          '검색 미적중은 AVEVA E3D에 해당 기능이 존재하지 않는다는 증거가 아닙니다.',
-        ],
-        next_step:
-          '철자나 PML 접두사(!!, !, $M), 영문 명령어 원형 또는 상위 개념 키워드로 바꾸어 재조회하거나, 미확인 사항임을 명시해 답변하세요.',
-      };
+    const blank = {
+      status: 'no_evidence',
+      release: statusInfo.release,
+      evidence: [],
+      symbol_matches: matchers.map(({ symbol }) => ({ symbol, match: 'missing' })),
+      limitations: [],
+      next_step: '핵심 심볼의 철자와 접두사, 명령 원형을 확인하고 조회 범위를 좁히세요.',
+    };
+    const lengthOf = response => JSON.stringify(response, null, 2).length;
+    const noEvidence = reason => {
+      blank.limitations = [reason];
+      if (lengthOf(blank) > this.maxResponseChars) blank.symbol_matches = [];
+      return blank;
+    };
+    if (!scores.size) {
+      return noEvidence('색인에 일치하는 근거가 없습니다. 검색 미적중만으로 기능의 유무를 판단할 수 없습니다.');
     }
 
-    // Fetch candidate documents for soft domain/version boosting and related linking
-    const topCandidateIds = [...scoreByDoc.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 20)
-      .map(([id]) => id);
-
-    const placeholders = topCandidateIds.map(() => '?').join(',');
-    const docRows = db
-      .prepare(`SELECT * FROM documents WHERE id IN (${placeholders})`)
-      .all(...topCandidateIds);
-    const docMap = new Map(docRows.map(r => [r.id, this.#parseDocRow(r)]));
-
-    // Soft boosts for module & e3d_version (never hard-exclude engineering-reference or unknown applies_to)
+    const exactCounts = new Map([...scores].map(([id, { matches }]) =>
+      [id, [...matches.values()].filter(match => match === 'exact').length]));
+    const candidateIds = [...scores.keys()]
+      .sort((left, right) =>
+        exactCounts.get(right) - exactCounts.get(left) || scores.get(right).score - scores.get(left).score || left.localeCompare(right))
+      .slice(0, 60);
+    const getDocs = ids => {
+      if (!ids.length) return [];
+      const placeholders = ids.map(() => '?').join(',');
+      return db.prepare('SELECT * FROM documents WHERE id IN (' + placeholders + ')')
+        .all(...ids).map(row => this.#parseDocRow(row));
+    };
     const modKey = moduleHint.toLowerCase().replace(/[^a-z0-9-]/g, '');
-    const preferredDomains = new Set([
-      ...(MODULE_DOMAIN_BOOST_MAP[modKey] || []),
-      ...(modKey ? [modKey] : []),
-    ]);
-    const verNorm = e3dVersion.toLowerCase();
+    const domains = Object.hasOwn(MODULE_DOMAIN_BOOST_MAP, modKey) ? MODULE_DOMAIN_BOOST_MAP[modKey] : [modKey];
+    const candidates = getDocs(candidateIds).map(doc => {
+      const stat = scores.get(doc.id);
+      const body = normalizeSymbolKey(doc.body);
+      const exactCount = matchers.filter(({ key, pattern }) => stat.matches.get(key) === 'exact' || pattern.test(body)).length;
+      const domainRank = doc.domain === domains[0] ? 2 : domains.includes(doc.domain) ? 1 : 0;
+      const versionMatch = classifyVersion(doc.applies_to, requestedVersion);
+      return { doc, stat, exactCount, domainRank, versionMatch };
+    });
+    candidates.sort((left, right) => {
+      const relevance = right.exactCount - left.exactCount;
+      if (relevance) return relevance;
+      if (right.exactCount) {
+        const scope = right.domainRank - left.domainRank || VERSION_RANK[right.versionMatch] - VERSION_RANK[left.versionMatch];
+        if (scope) return scope;
+      }
+      return (right.stat.score + 16 * right.domainRank) - (left.stat.score + 16 * left.domainRank)
+        || left.doc.id.localeCompare(right.doc.id);
+    });
 
-    for (const [id, doc] of docMap.entries()) {
-      let bonus = 0;
-      if (preferredDomains.size > 0) {
-        if (preferredDomains.has(doc.domain)) bonus += 16;
-        else if (doc.domain === 'engineering-reference') bonus += 6;
-      }
-      if (verNorm && verNorm !== 'unknown' && verNorm !== '미상') {
-        const matchesRelease = doc.applies_to.some(
-          a =>
-            a.releases.some(r => r.toLowerCase().includes(verNorm) || verNorm.includes(r.toLowerCase())) ||
-            a.product.toLowerCase().includes(verNorm)
-        );
-        if (matchesRelease) bonus += 10;
-      }
-      if (bonus > 0) addScore(id, bonus, null);
+    const relatedIds = candidates[0]?.doc.related
+      .map(({ id }) => id).filter(id => !candidateIds.includes(id)).slice(0, 3) ?? [];
+    for (const doc of getDocs(relatedIds)) {
+      candidates.push({ doc, stat: { reasons: new Set(), matches: new Map() }, versionMatch: classifyVersion(doc.applies_to, requestedVersion) });
     }
 
-    const rankedIds = [...docMap.keys()].sort(
-      (a, b) => (scoreByDoc.get(b) || 0) - (scoreByDoc.get(a) || 0) || a.localeCompare(b)
-    );
+    const response = { ...blank, status: 'found', evidence: [] };
+    const notices = {
+      symbols: '일부 심볼은 부분 일치하거나 확인되지 않았습니다.',
+      version: '요청 버전에 직접 대응하는 근거가 부족합니다. 이전 자료는 호환 조건을 확인하세요.',
+      size: '응답 한도로 일부 근거가 생략됐습니다.',
+    };
+    const nextStep = '본문의 구문과 적용 조건을 확인하세요. 필요한 근거가 빠졌으면 핵심 심볼로 한 번 더 조회하세요.';
+    const reserved = { ...response, limitations: Object.values(notices), next_step: nextStep };
+    let omittedForSize = false;
 
-    // Consider high-value 1-hop related docs from the #1 hit if there's budget and strong relevance
-    const primaryDoc = docMap.get(rankedIds[0]);
-    const candidatePool = [...rankedIds];
-    if (primaryDoc && primaryDoc.related.length > 0) {
-      const missingRelIds = primaryDoc.related
-        .map(r => r.id)
-        .filter(id => !docMap.has(id))
-        .slice(0, 3);
-      if (missingRelIds.length > 0) {
-        const relPlaceholders = missingRelIds.map(() => '?').join(',');
-        const relRows = db
-          .prepare(`SELECT * FROM documents WHERE id IN (${relPlaceholders})`)
-          .all(...missingRelIds);
-        for (const r of relRows) {
-          const parsed = this.#parseDocRow(r);
-          docMap.set(parsed.id, parsed);
-          // Insert right after top direct matches if direct matches are few, or as supplementary contrast
-          if (!candidatePool.includes(parsed.id)) {
-            candidatePool.splice(Math.min(2, candidatePool.length), 0, parsed.id);
-          }
-        }
-      }
-    }
-
-    // Pack complete evidence units within maxEvidenceCount and maxResponseChars without mid-doc truncation
-    const selectedEvidence = [];
-    const omittedForSize = [];
-    const envelopeOverheadChars = 1400;
-    const charBudget = Math.max(1500, this.maxResponseChars - envelopeOverheadChars);
-    let usedChars = 0;
-
-    for (const id of candidatePool) {
-      if (selectedEvidence.length >= this.maxEvidenceCount) break;
-      const doc = docMap.get(id);
-      if (!doc) continue;
-
-      const evItem = {
+    for (const { doc, stat, versionMatch } of candidates) {
+      if (response.evidence.length >= this.maxEvidenceCount) break;
+      const packed = { ...reserved, evidence: response.evidence };
+      const remaining = this.maxResponseChars - lengthOf(packed);
+      const entryOverhead = lengthOf({ evidence: [] });
+      const entry = {
         evidence_id: doc.id,
         title: doc.title,
         domain: doc.domain,
         applies_to_status: doc.applies_to_status,
-        applies_to:
-          doc.applies_to_status === 'specified'
-            ? doc.applies_to
-            : [{ product: 'AVEVA E3D (적용 버전 메타데이터 미상)', releases: ['unknown'] }],
-        matched_symbols: [...(matchedReasons.get(doc.id) || [])].slice(0, 8),
+        applies_to: doc.applies_to_status === 'specified'
+          ? doc.applies_to
+          : [{ product: 'AVEVA E3D (적용 버전 메타데이터 미상)', releases: ['unknown'] }],
+        version_match: versionMatch,
+        matched_symbols: [...stat.reasons].slice(0, 8),
         symbols: doc.symbols.slice(0, 12),
+        exact_symbols: [],
+        partial_symbols: [],
         conditions_and_exceptions: doc.highlights,
         related_contrasts: doc.related.slice(0, 5),
-        content: doc.body,
+        content: '',
       };
-
-      const serializedLen = JSON.stringify(evItem, null, 2).length;
-      if (usedChars + serializedLen > charBudget) {
-        if (selectedEvidence.length === 0) {
-          const baseMetaLen = JSON.stringify({ ...evItem, content: '' }, null, 2).length;
-          const bodyBudget = Math.max(800, charBudget - baseMetaLen - 250);
-          const wholeSections = this.#fitCompleteUnits(doc.body, bodyBudget);
-          evItem.content = wholeSections.text;
-          if (wholeSections.omittedHeadings.length > 0) {
-            evItem.conditions_and_exceptions = [
-              ...evItem.conditions_and_exceptions,
-              `응답 길이 제한(${this.maxResponseChars}자)으로 생략된 하위 절: ${wholeSections.omittedHeadings.join(', ')}`,
-            ];
-          }
-          selectedEvidence.push(evItem);
-          usedChars += JSON.stringify(evItem, null, 2).length;
-        } else {
-          omittedForSize.push({ id: doc.id, title: doc.title, symbols: doc.symbols.slice(0, 3) });
-        }
-        continue;
+      const fits = () => lengthOf({ evidence: [entry] }) - entryOverhead <= remaining;
+      if (!fits()) {
+        omittedForSize = true;
+        entry.related_contrasts = [];
+        if (!fits()) entry.conditions_and_exceptions = [];
+        if (!fits()) continue;
       }
 
-      selectedEvidence.push(evItem);
-      usedChars += serializedLen;
+      const { blocks, complete } = parseMarkdown(doc.body);
+      const addContent = (text, full = false) => {
+        entry.content = text;
+        entry.exact_symbols = [];
+        entry.partial_symbols = [];
+        const searchable = normalizeSymbolKey(text);
+        for (const { symbol, key, pattern } of matchers) {
+          if (pattern.test(searchable) || (full && stat.matches.get(key) === 'exact')) entry.exact_symbols.push(symbol);
+          else if (stat.matches.has(key)) entry.partial_symbols.push(symbol);
+        }
+      };
+      if (complete && blocks.length) {
+        addContent(doc.body, true);
+        if (fits()) {
+          response.evidence.push(entry);
+          continue;
+        }
+      }
+
+      omittedForSize = true;
+      entry.related_contrasts = [];
+      const priorities = excerptBlocks(blocks, matchers);
+      const selected = new Set();
+      const renderSelected = () => renderBlocks(blocks.filter((_, index) => selected.has(index)));
+      const addBlocks = () => {
+        for (const { index } of priorities) {
+          selected.add(index);
+          addContent(renderSelected());
+          if (!fits()) selected.delete(index);
+        }
+      };
+      addBlocks();
+      if (!selected.size && entry.conditions_and_exceptions.length) {
+        entry.conditions_and_exceptions = [];
+        addBlocks();
+      }
+      if (selected.size) {
+        addContent(renderSelected());
+        response.evidence.push(entry);
+      }
     }
 
-    const limitations = [];
-    if (selectedEvidence.some(e => e.applies_to_status === 'unknown')) {
-      limitations.push(
-        '일부 근거 문서는 특정 E3D 세부 릴리스 번호가 명시되지 않은 공통 기술/공학 기준(applies_to_status: unknown)이므로, 설치 환경 사양에 의존하는 세부 항목은 실제 프로젝트 설정과 대조해야 합니다.'
-      );
-    }
-    if (omittedForSize.length > 0) {
-      const hintList = omittedForSize
-        .slice(0, 3)
-        .map(o => `${o.title}${o.symbols.length ? ` (${o.symbols.join(', ')})` : ''}`)
-        .join('; ');
-      limitations.push(
-        `단일 응답 한도(최대 ${this.maxEvidenceCount}건 / ${this.maxResponseChars}자) 보호를 위해 문서를 중간 절단하지 않고 추가 후보를 제외했습니다: ${hintList}`
-      );
-    }
-    const topScore = scoreByDoc.get(rankedIds[0]) || 0;
-    const isWeakMatch = topScore < 20;
-
-    const responseObj = {
-      status: 'found',
-      release: statusInfo.release,
-      evidence: selectedEvidence,
-      limitations,
-      next_step: isWeakMatch
-        ? '부분 일치 근거만 확인되었습니다. 핵심 명령어·심볼이 더 있다면 symbols에 지정하여 좁혀 조회하고, 확인되지 않은 동작은 단정하지 마세요.'
-        : omittedForSize.length > 0
-          ? '충분한 근거가 확보되었다면 바로 답변을 작성하고, 제외된 대조 항목이 결론에 필수적인 경우에만 해당 심볼로 1회 추가 조회하세요.'
-          : '반환된 근거의 적용 조건과 예외를 대조해 답변을 작성하고, 충분한 근거가 확보되었으므로 추가 조회를 멈추세요.',
-    };
-
-    while (JSON.stringify(responseObj, null, 2).length > this.maxResponseChars && responseObj.evidence.length > 1) {
-      responseObj.evidence.pop();
-    }
-
-    return responseObj;
+    if (!response.evidence.length) return noEvidence('응답 한도 안에 완결된 근거를 담지 못했습니다.');
+    response.symbol_matches = matchers.map(({ symbol }) => {
+      const exact = response.evidence.some(entry => entry.exact_symbols.includes(symbol));
+      const partial = response.evidence.some(entry => entry.partial_symbols.includes(symbol));
+      return { symbol, match: exact ? 'exact' : partial ? 'partial' : 'missing' };
+    });
+    if (response.symbol_matches.some(({ match }) => match !== 'exact')) response.limitations.push(notices.symbols);
+    if (requestedVersion && !response.evidence.some(entry => entry.version_match === 'match')) response.limitations.push(notices.version);
+    if (omittedForSize) response.limitations.push(notices.size);
+    response.next_step = nextStep;
+    return response;
   }
 
   #parseDocRow(row) {
@@ -415,35 +497,4 @@ export class SearchEngine {
     };
   }
 
-  #fitCompleteUnits(body, maxSerializedChars) {
-    const sections = body.split(/(?=^##\s+)/m);
-    let acc = '';
-    const omittedHeadings = [];
-
-    const fits = str => JSON.stringify(str).length <= maxSerializedChars;
-
-    for (const sec of sections) {
-      const candidate = acc ? `${acc}${sec}` : sec;
-      if (fits(candidate)) {
-        acc = candidate;
-      } else if (!acc) {
-        // Split single oversized section into complete blocks (fenced code blocks or paragraphs), never mid-fence
-        const blocks = sec.match(/```[\s\S]*?```|(?:(?!```)[^\n]+\n?)+/g) || [sec];
-        for (const blk of blocks) {
-          const next = acc ? `${acc}\n${blk.trim()}` : blk.trim();
-          if (fits(next)) {
-            acc = next;
-          } else {
-            break;
-          }
-        }
-        const hm = sec.match(/^##\s+(.+)$/m);
-        if (hm) omittedHeadings.push(`${hm[1].trim()} (하위 블록 일부)`);
-      } else {
-        const hm = sec.match(/^##\s+(.+)$/m);
-        if (hm) omittedHeadings.push(hm[1].trim());
-      }
-    }
-    return { text: acc.trim(), omittedHeadings };
-  }
 }

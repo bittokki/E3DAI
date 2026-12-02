@@ -66,7 +66,8 @@ export class SecurityStore {
         token_sha256 TEXT UNIQUE NOT NULL,
         created_at TEXT NOT NULL,
         revoked_at TEXT,
-        last_used_at TEXT
+        last_used_at TEXT,
+        unlimited INTEGER NOT NULL DEFAULT 0 CHECK (unlimited IN (0, 1))
       );
 
       CREATE TABLE IF NOT EXISTS usage_counters (
@@ -81,6 +82,21 @@ export class SecurityStore {
         last_at TEXT NOT NULL
       );
     `);
+
+    const hasUnlimitedColumn = () => this.db.prepare('PRAGMA table_info(api_tokens)')
+      .all().some(column => column.name === 'unlimited');
+    if (!hasUnlimitedColumn()) {
+      this.db.exec('BEGIN IMMEDIATE TRANSACTION');
+      try {
+        if (!hasUnlimitedColumn()) {
+          this.db.exec('ALTER TABLE api_tokens ADD COLUMN unlimited INTEGER NOT NULL DEFAULT 0 CHECK (unlimited IN (0, 1))');
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   close() {
@@ -90,7 +106,7 @@ export class SecurityStore {
     }
   }
 
-  issueToken(deviceId, label = '') {
+  issueToken(deviceId, label = '', { unlimited = false } = {}) {
     const cleanId = String(deviceId ?? '').trim();
     if (!/^[a-zA-Z0-9._-]{2,64}$/.test(cleanId)) {
       throw new Error('device_id must be 2-64 characters using [a-zA-Z0-9._-].');
@@ -101,21 +117,23 @@ export class SecurityStore {
 
     this.db
       .prepare(
-        `INSERT INTO api_tokens (device_id, label, token_sha256, created_at, revoked_at, last_used_at)
-         VALUES (?, ?, ?, ?, NULL, NULL)
+        `INSERT INTO api_tokens (device_id, label, token_sha256, created_at, revoked_at, last_used_at, unlimited)
+         VALUES (?, ?, ?, ?, NULL, NULL, ?)
          ON CONFLICT(device_id) DO UPDATE SET
            label = excluded.label,
            token_sha256 = excluded.token_sha256,
            created_at = excluded.created_at,
-           revoked_at = NULL`
+           revoked_at = NULL,
+           unlimited = excluded.unlimited`
       )
-      .run(cleanId, String(label ?? '').trim().slice(0, 120), tokenHash, nowIso);
+      .run(cleanId, String(label ?? '').trim().slice(0, 120), tokenHash, nowIso, Number(unlimited));
 
     return {
       deviceId: cleanId,
       label: String(label ?? '').trim().slice(0, 120),
       token: rawToken,
       createdAt: nowIso,
+      unlimited,
     };
   }
 
@@ -131,7 +149,7 @@ export class SecurityStore {
   listTokens() {
     return this.db
       .prepare(
-        `SELECT device_id, label, created_at, revoked_at, last_used_at
+        `SELECT device_id, label, created_at, revoked_at, last_used_at, unlimited
          FROM api_tokens
          ORDER BY created_at DESC`
       )
@@ -143,6 +161,7 @@ export class SecurityStore {
         created_at: r.created_at,
         revoked_at: r.revoked_at,
         last_used_at: r.last_used_at,
+        unlimited: r.unlimited === 1,
       }));
   }
 
@@ -248,6 +267,15 @@ export class SecurityStore {
 
     this.db.exec('BEGIN IMMEDIATE TRANSACTION');
     try {
+      const token = this.db.prepare('SELECT unlimited FROM api_tokens WHERE device_id = ?').get(deviceId);
+      if (token?.unlimited === 1) {
+        upsertStmt.run(`query:unlimited:day:${dayKey}`, nowIso);
+        upsertStmt.run(`query:unlimited:month:${monthKey}`, nowIso);
+        upsertStmt.run(kDevDay, nowIso);
+        this.db.exec('COMMIT');
+        return { allowed: true };
+      }
+
       const curMin = Number(getCountStmt.get(kMin)?.count || 0);
       if (curMin >= this.ratePerMinuteDevice) {
         this.db.exec('COMMIT');
@@ -348,9 +376,9 @@ export class SecurityStore {
         this_month: getCount(`http:month:${monthKey}`),
       },
       knowledge_queries: {
-        today: getCount(`query:day:${dayKey}`),
+        today: getCount(`query:day:${dayKey}`) + getCount(`query:unlimited:day:${dayKey}`),
         daily_limit: this.quotaDailyTotal,
-        this_month: getCount(`query:month:${monthKey}`),
+        this_month: getCount(`query:month:${monthKey}`) + getCount(`query:unlimited:month:${monthKey}`),
         monthly_limit: this.quotaMonthlyTotal,
         by_device_today: Object.fromEntries(
           deviceRows.map(r => {

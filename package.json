@@ -14,7 +14,8 @@
     "stats": "node --no-warnings=ExperimentalWarning src/cli.mjs stats",
     "backup": "node --no-warnings=ExperimentalWarning src/cli.mjs backup",
     "restore": "node --no-warnings=ExperimentalWarning src/cli.mjs restore",
-    "test": "node --no-warnings=ExperimentalWarning tests/verify-all.mjs"
+    "test": "node --no-warnings=ExperimentalWarning tests/verify-all.mjs",
+    "test:syntax": "node --no-warnings=ExperimentalWarning tests/verify-syntax.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
